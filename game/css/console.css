@@ -1,0 +1,19 @@
+/* The Ember Atlas — survey-console shell. The game itself is drawn on canvas;
+   this sheet only frames the page so the canvas fills a desktop viewport. */
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #04060f;
+  height: 100%;
+  overflow: hidden;
+}
+
+canvas#game {
+  display: block;
+  width: 1280px;
+  height: 720px;
+  margin: 0 auto;
+  background: #070b1a;
+  image-rendering: auto;
+  cursor: crosshair;
+}
