@@ -1,299 +1,376 @@
-// main.js — one job: run the game. Holds the state, the loop, every action
-// the pilot can take (jump, scan, survey, refuel, repair, scoop, claim,
-// rescue), the clock, and the win/lose rules. Rendering lives in render.js,
-// input in input.js.
-import { buildGalaxy, jumpCost, jumpHours, homeSystem, systemById } from './galaxy.js';
-import { newShip, beginFlight, stepFlight, isFlying } from './ship.js';
-import { scanSystem, claimSite, surveyPlanet, SCAN_HOURS } from './scan.js';
-import { refuel, repair, scoop, rescue, RESCUE_COST, RESCUE_HOURS } from './economy.js';
-import { draw } from './render.js';
-import { attachInput } from './input.js';
-import { newAudio, blip, scanPing, discoveryChime, jumpSweep, badBuzz } from './audio.js';
+// main.js — EMBERLINE: rescue tug of the Ember Reach.
+// One job: own the loop and the rules. Rendering lives in render.js,
+// physics in ship.js, the map in galaxy.js, the money in economy.js.
+import { buildSystem, nearestStation, WORLD } from './galaxy.js';
+import { createTug, stepTug, canDock, canDeliver } from './ship.js';
+import { createPulse, stepPulse, SCAN_COOLDOWN, SCAN_FUEL_COST, SCAN_RADIUS } from './scan.js';
+import { createEconomy, rescuePayout, fuelPrice, repairPrice, stepClock, finalScore } from './economy.js';
+import { createInput, attachInput, wasPressed, endFrame } from './input.js';
+import { makeCamera, followCamera, render } from './render.js';
+import { sfx, unlockAudio, toggleMute } from './audio.js';
 
-const DAY_HOURS = 24;
-const WINDOW_DAYS = 30;
-const SURVEY_HOURS = 4;
-const REFUEL_HOURS = 2;
-
+const SEED = 20261204;
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 
-function freshState() {
-  const galaxy = buildGalaxy();
-  const home = homeSystem(galaxy);
-  home.charted = true;
-  const ship = newShip(home);
-  return {
-    galaxy,
-    ship,
-    phase: 'start', // start | play | help | won | lost
-    day: 1,
-    hour: 8,
-    selectedId: home.id,
-    routeCost: 0,
-    log: [{ day: 1, hour: 8, kind: 'good', text: 'Emberlight docked at Kestrel\'s Rest. Window: 30 days.' }],
-    ticker: 'Chart 12 systems, then bring the atlas home.',
-    tickerBad: false,
-    banner: null,
-    scanAnim: null,
-    loseReason: '',
-    ui: { buttons: [] },
-    audio: newAudio(),
-    now: 0,
-  };
-}
+const system = buildSystem(SEED);
+const input = createInput();
+attachInput(input, canvas);
+const cam = makeCamera();
+const tug = createTug(2950, 1980);
+const economy = createEconomy();
 
-const state = freshState();
-
-function log(kind, text) {
-  state.log.push({ day: state.day, hour: state.hour, kind, text });
-  if (state.log.length > 40) state.log.shift();
-}
-
-function setTicker(text, bad = false) {
-  state.ticker = text;
-  state.tickerBad = bad;
-}
-
-// Advance the mission clock by h hours; returns false when the window closes.
-function advanceClock(h) {
-  state.hour += h;
-  while (state.hour >= DAY_HOURS) {
-    state.hour -= DAY_HOURS;
-    state.day += 1;
-  }
-  if (state.day > WINDOW_DAYS) {
-    endGame(false, 'The survey window has closed — Day 30 is over.');
-    return false;
-  }
-  return true;
-}
-
-function endGame(won, reason = '') {
-  state.phase = won ? 'won' : 'lost';
-  state.loseReason = reason;
-  if (won) log('relic', 'ATLAS COMPLETE — the Ember Reach is charted.');
-  else log('bad', reason);
-}
-
-function chartedCount() {
-  return state.galaxy.systems.filter((s) => s.charted).length;
-}
-
-function selectedSystem() {
-  return systemById(state.galaxy, state.selectedId);
-}
-
-function checkWin() {
-  const home = homeSystem(state.galaxy);
-  if (chartedCount() === 12 && state.ship.systemId === home.id && !isFlying(state.ship)) {
-    endGame(true);
-    return true;
-  }
-  return false;
-}
-
-function checkHull() {
-  if (state.ship.hull <= 0) {
-    state.ship.hull = 0;
-    endGame(false, 'Hull failure — the Emberlight is lost.');
-    return false;
-  }
-  return true;
-}
-
-function maybeRepair() {
-  // Hull plating slowly repairs the ship, one point per jump.
-  if (state.ship.upgrades.includes('plating') && state.ship.hull < state.ship.hullMax) {
-    state.ship.hull = Math.min(state.ship.hull + 1, state.ship.hullMax);
-  }
-}
-
-const actions = {
-  blip() { blip(state.audio); },
-  toggleMute() {
-    state.audio.muted = !state.audio.muted;
-    setTicker(state.audio.muted ? 'Sound off.' : 'Sound on.');
-  },
-  restart() {
-    const next = freshState();
-    Object.keys(next).forEach((k) => { state[k] = next[k]; });
-    state.phase = 'play';
-  },
-  jump() {
-    const ship = state.ship;
-    const target = selectedSystem();
-    if (!target || target.id === ship.systemId || isFlying(ship)) return;
-    const cost = jumpCost(ship, target);
-    if (ship.fuel < cost) {
-      setTicker(`Not enough fuel — need ${cost}, have ${Math.floor(ship.fuel)}.`, true);
-      badBuzz(state.audio);
-      return;
-    }
-    ship.fuel -= cost;
-    const hours = jumpHours(ship, target);
-    beginFlight(ship, { x: ship.x, y: ship.y }, target);
-    jumpSweep(state.audio);
-    state.pendingArrival = target.id;
-    state.pendingHours = hours;
-    setTicker(`Jumping to ${target.name} — ${hours}h, ${cost} fuel.`);
-  },
-  scan() {
-    const ship = state.ship;
-    const sys = selectedSystem();
-    if (!sys || sys.id !== ship.systemId || isFlying(ship)) return;
-    if (sys.scanned) { setTicker(`${sys.name} is already scanned.`, true); return; }
-    const newly = scanSystem(state, sys);
-    state.scanAnim = { x: sys.x, y: sys.y, start: state.now };
-    scanPing(state.audio);
-    if (!advanceClock(SCAN_HOURS)) return;
-    if (newly.length === 0) {
-      log('info', `Scanned ${sys.name} — nothing hidden here.`);
-      setTicker(`Scan of ${sys.name}: nothing hidden.`);
-    } else {
-      for (const s of newly) log('good', `Scan found: ${s.label} at ${sys.name}.`);
-      setTicker(`Scan found ${newly.length} hidden site${newly.length > 1 ? 's' : ''} at ${sys.name}.`);
-    }
-  },
-  survey() {
-    const ship = state.ship;
-    const sys = selectedSystem();
-    if (!sys || sys.id !== ship.systemId || isFlying(ship)) return;
-    const planet = sys.planets.find((p) => !p.surveyed);
-    if (!planet) { setTicker('Every planet here is surveyed.', true); return; }
-    const line = surveyPlanet(state, sys, planet);
-    blip(state.audio);
-    if (!advanceClock(SURVEY_HOURS)) return;
-    log('good', line + '.');
-    setTicker(line + '.');
-  },
-  refuel() {
-    const ship = state.ship;
-    const sys = selectedSystem();
-    if (!sys || sys.id !== ship.systemId || sys.kind !== 'station' || isFlying(ship)) return;
-    const bought = refuel(ship);
-    if (bought <= 0) { setTicker(ship.fuel >= ship.fuelMax ? 'Tank is full.' : 'Not enough credits for fuel.', true); return; }
-    blip(state.audio);
-    if (!advanceClock(REFUEL_HOURS)) return;
-    log('good', `Refuelled +${bought} fuel at ${sys.name} (−${bought * 2} cr).`);
-    setTicker(`Refuelled +${bought} fuel.`);
-  },
-  repair() {
-    const ship = state.ship;
-    const sys = selectedSystem();
-    if (!sys || sys.id !== ship.systemId || sys.kind !== 'station' || isFlying(ship)) return;
-    const fixed = repair(ship);
-    if (fixed <= 0) { setTicker(ship.hull >= ship.hullMax ? 'Hull is sound.' : 'Not enough credits for repairs.', true); return; }
-    blip(state.audio);
-    if (!advanceClock(REFUEL_HOURS)) return;
-    log('good', `Hull repaired +${fixed} at ${sys.name} (−${fixed} cr).`);
-    setTicker(`Hull repaired +${fixed}.`);
-  },
-  scoop() {
-    const ship = state.ship;
-    const sys = selectedSystem();
-    if (!sys || sys.id !== ship.systemId || sys.kind !== 'gas' || isFlying(ship)) return;
-    const gained = scoop(ship);
-    if (gained <= 0) { setTicker('Tank is full.', true); return; }
-    blip(state.audio);
-    if (!advanceClock(SURVEY_HOURS)) return;
-    log('info', `Scooped +${gained} fuel from ${sys.name} — storm cost 8 hull.`);
-    setTicker(`Scooped +${gained} fuel (−8 hull).`);
-    checkHull();
-  },
-  claim() {
-    const ship = state.ship;
-    const sys = selectedSystem();
-    if (!sys || sys.id !== ship.systemId || isFlying(ship)) return;
-    const site = sys.sites.find((s) => s.revealed && !s.claimed);
-    if (!site) { setTicker('No revealed site to claim here.', true); return; }
-    const line = claimSite(state, sys, site);
-    discoveryChime(state.audio);
-    if (line) {
-      log(site.reward === 'relic' ? 'relic' : 'good', line + '.');
-      setTicker(line + '.');
-      if (site.reward === 'relic') {
-        state.banner = state.banner || { text: '◈ RELIC RECOVERED', until: state.now + 3200 };
-      }
-    }
-  },
-  rescue() {
-    const ship = state.ship;
-    if (ship.fuel >= 6 || isFlying(ship)) return;
-    if (!rescue(ship)) {
-      setTicker(`Rescue costs ${RESCUE_COST} cr — you cannot afford it.`, true);
-      badBuzz(state.audio);
-      return;
-    }
-    if (!advanceClock(RESCUE_HOURS)) return;
-    log('bad', `Rescue tug refuelled +${40} fuel (−${RESCUE_COST} cr, 12h lost).`);
-    setTicker('Rescue tug refuelled you. 12 hours lost.');
-  },
+const state = {
+  system, tug, economy, cam,
+  phase: 'title', // title | play | over
+  log: [],
+  pulses: { list: [] },
+  scanCooldown: 0,
+  flareWarn: 0,
+  flareTimer: 42, // seconds until the next solar flare
+  flareActive: 0,
+  nav: null,
+  scene: null,
+  time: 0,
+  paused: false,
+  lowO2Warned: new Set(),
 };
 
-attachInput(canvas, state, actions);
+function addLog(text, tone = 'info') {
+  state.log.push({ text, tone });
+  if (state.log.length > 12) state.log.shift();
+}
 
-// The loop: step the flight, handle arrival, draw every frame.
-let last = performance.now();
-function frame(t) {
-  const dt = Math.min(0.05, (t - last) / 1000);
-  last = t;
-  state.now = t;
-  if (state.ship.flight && stepFlight(state.ship, dt)) {
-    const arrived = systemById(state.galaxy, state.pendingArrival);
-    state.ship.systemId = arrived.id;
-    state.ship.trail = [];
-    arrived.visits += 1;
-    const hours = state.pendingHours || 6;
-    if (advanceClock(hours)) {
-      if (!arrived.charted) {
-        arrived.charted = true;
-        log('good', `Arrived at ${arrived.name} — system charted (${chartedCount()}/12).`);
-        setTicker(`${arrived.name} charted. ${chartedCount()}/12 systems.`);
-      } else {
-        log('info', `Arrived at ${arrived.name}.`);
-      }
-      // hazards on arrival
-      if (arrived.hazard === 'asteroid' && !state.ship.upgrades.includes('plating')) {
-        state.ship.hull = Math.max(1, state.ship.hull - 6);
-        log('bad', 'Asteroid belt — hull −6.');
-        setTicker('Asteroid belt — hull −6.', true);
-      }
-      if (arrived.hazard === 'flare' && arrived.visits === 1) {
-        state.ship.hull = Math.max(1, state.ship.hull - 5);
-        log('bad', 'Solar flare — hull −5.');
-        setTicker('Solar flare — hull −5.', true);
-      }
-      maybeRepair();
-      if (!checkHull()) { draw(ctx, state, t); requestAnimationFrame(frame); return; }
-      checkWin();
+addLog('00:00 — Shift start. 10 distress calls.', 'info');
+addLog('Haven Ring: fuel 20cr · repair 30cr.', 'info');
+addLog('Scan [S] finds beacons. Dock [E] close.', 'info');
+
+// --- scene staging (for the maker's screenshots: real renders, staged states)
+function stageScene(name) {
+  state.scene = name;
+  state.phase = 'play';
+  const sys = system;
+  if (name === 'cover') {
+    // Mid-tow past Haven Ring: a rescue in progress, log full, beacons ahead.
+    tug.x = 2800; tug.y = 1500; tug.vx = 55; tug.vy = -12; tug.angle = -0.4;
+    tug.fuel = 68; tug.hull = 92;
+    const b = sys.beacons[0];
+    b.revealed = true; tug.towing = b;
+    sys.beacons[1].x = 3250; sys.beacons[1].y = 1750; sys.beacons[1].revealed = true;
+    sys.beacons[3].x = 2700; sys.beacons[3].y = 1700; sys.beacons[3].revealed = true;
+    for (const i of [5, 7, 9]) sys.beacons[i].rescued = true;
+    economy.credits = 340; economy.rescued = 3; economy.shiftLeft = 278;
+    state.log = [
+      { text: '00:00 — Shift start. 10 distress calls.', tone: 'info' },
+      { text: '00:41 — Rescued SS Vireo Queen +190cr.', tone: 'good' },
+      { text: '01:03 — Found fuel drum near Cinder.', tone: 'good' },
+      { text: '01:19 — Towing SS Meridian, O2 02:10.', tone: 'info' },
+      { text: '01:22 — Flare passed. Hull holding.', tone: 'info' },
+    ];
+    state.time = 480;
+  } else if (name === 'scan') {
+    // A scan pulse mid-flight, three beacons lit up at once.
+    tug.x = 1500; tug.y = 2300; tug.vx = 0; tug.vy = 0; tug.angle = 0.6;
+    tug.fuel = 81; tug.hull = 100;
+    const pulse = createPulse(tug.x, tug.y, SCAN_RADIUS);
+    pulse.r = 520;
+    state.pulses.list.push(pulse);
+    for (const i of [2, 4, 6]) sys.beacons[i].revealed = true;
+    sys.beacons[2].x = 1650; sys.beacons[2].y = 2100;
+    sys.beacons[4].x = 1200; sys.beacons[4].y = 2500;
+    sys.beacons[6].x = 1900; sys.beacons[6].y = 2550;
+    sys.beacons[8].rescued = true;
+    economy.credits = 120; economy.rescued = 1; economy.shiftLeft = 347;
+    state.log = [
+      { text: '00:00 — Shift start. 10 distress calls.', tone: 'info' },
+      { text: '00:12 — Scan: three beacons in range.', tone: 'info' },
+      { text: '00:13 — FV Dustline near the debris field.', tone: 'bad' },
+    ];
+    state.time = 120;
+  } else if (name === 'rescue') {
+    // Docked to a stranded ship, crew transfer under way, O2 critical.
+    const b = sys.beacons[1];
+    b.revealed = true;
+    b.x = 1900; b.y = 2200;
+    tug.x = b.x - 46; tug.y = b.y + 10; tug.vx = 0; tug.vy = 0; tug.angle = 0;
+    tug.towing = b;
+    b.o2 = 41;
+    tug.fuel = 54; tug.hull = 88;
+    for (const i of [5, 9]) sys.beacons[i].rescued = true;
+    economy.credits = 210; economy.rescued = 2; economy.shiftLeft = 328;
+    state.log = [
+      { text: '00:00 — Shift start. 10 distress calls.', tone: 'info' },
+      { text: '00:31 — Docked FV Lowtide. Transfer 70%.', tone: 'good' },
+      { text: '00:32 — O2 00:41 — hurry, Lantern.', tone: 'bad' },
+    ];
+    state.time = 300;
+  } else if (name === 'atlas') {
+    // Zoomed-out Reach map: the whole route, beacons and stations at once.
+    cam.x = WORLD.w / 2; cam.y = WORLD.h / 2; cam.zoom = 0.24;
+    tug.x = 2950; tug.y = 1980; tug.vx = 0; tug.vy = 0; tug.angle = -1.2;
+    tug.fuel = 73; tug.hull = 95;
+    for (const b of sys.beacons) b.revealed = true;
+    for (const i of [5, 7, 8, 9]) sys.beacons[i].rescued = true;
+    state.nav = { x: sys.beacons[0].x, y: sys.beacons[0].y };
+    economy.credits = 410; economy.rescued = 4; economy.shiftLeft = 259;
+    state.log = [
+      { text: '00:00 — Shift start. 10 distress calls.', tone: 'info' },
+      { text: '01:40 — Four rescues banked. Six remain.', tone: 'good' },
+      { text: '01:41 — SS Northlight is the far one.', tone: 'info' },
+    ];
+    state.time = 600;
+  }
+  followCamera(cam, tug.x, tug.y, 1);
+  if (name !== 'atlas') cam.zoom = 1;
+  else { cam.x = WORLD.w / 2; cam.y = WORLD.h / 2; cam.zoom = 0.24; }
+  state.paused = true;
+}
+
+// Read ?scene= from the URL before the first frame.
+const sceneParam = new URLSearchParams(window.location.search).get('scene');
+if (sceneParam) stageScene(sceneParam);
+
+// --- rules -------------------------------------------------------------------
+
+function nearestBeacon(range) {
+  let best = null;
+  let bd = Infinity;
+  for (const b of system.beacons) {
+    if (b.rescued || b.lost) continue;
+    const d = Math.hypot(tug.x - b.x, tug.y - b.y);
+    if (d < bd) { bd = d; best = b; }
+  }
+  return bd < range ? { beacon: best, dist: bd } : null;
+}
+
+function doScan(cx, cy, radius) {
+  if (state.scanCooldown > 0 || tug.fuel < SCAN_FUEL_COST) return;
+  tug.fuel -= SCAN_FUEL_COST;
+  state.scanCooldown = SCAN_COOLDOWN;
+  state.pulses.list.push(createPulse(cx, cy, radius));
+  sfx.scan();
+}
+
+function tryDock() {
+  if (tug.towing) {
+    // Release the tow (abandon the rescue, the ship keeps drifting).
+    addLog(`Released tow: ${tug.towing.name} still adrift.`, 'bad');
+    tug.towing = null;
+    return;
+  }
+  const near = nearestBeacon(78);
+  if (near && canDock(tug, near.beacon)) {
+    tug.towing = near.beacon;
+    addLog(`Docked ${near.beacon.name}. Tow it to a station.`, 'good');
+    sfx.dock();
+  }
+}
+
+function tryDeliver() {
+  if (!tug.towing) return;
+  for (const st of system.stations) {
+    if (canDeliver(tug, st)) {
+      const b = tug.towing;
+      b.rescued = true;
+      const pay = rescuePayout(b);
+      economy.credits += pay;
+      economy.rescued += 1;
+      tug.fuel = Math.min(100, tug.fuel + 25);
+      tug.towing = null;
+      addLog(`Rescued ${b.name} +${pay}cr, ${b.crew} crew.`, 'good');
+      sfx.rescue();
+      return;
     }
   }
-  draw(ctx, state, t);
+}
+
+function tryRefuelRepair() {
+  for (const st of system.stations) {
+    if (!canDeliver(tug, st)) continue;
+    if (wasPressed(input, 'KeyR') && tug.fuel < 100 && economy.credits >= fuelPrice(st)) {
+      economy.credits -= fuelPrice(st);
+      tug.fuel = Math.min(100, tug.fuel + 10);
+      addLog(`Refuel +10 at ${st.name} -${fuelPrice(st)}cr.`, 'info');
+      sfx.pickup();
+    }
+    if (wasPressed(input, 'KeyP') && tug.hull < 100 && economy.credits >= repairPrice(st)) {
+      economy.credits -= repairPrice(st);
+      tug.hull = Math.min(100, tug.hull + 10);
+      addLog(`Repair +10 hull at ${st.name} -${repairPrice(st)}cr.`, 'info');
+      sfx.pickup();
+    }
+  }
+}
+
+function stepBeacons(dt) {
+  for (const b of system.beacons) {
+    if (b.rescued || b.lost) continue;
+    if (tug.towing === b) continue; // towed ships are safe: crew is aboard
+    b.o2 -= dt;
+    if (b.o2 <= 60 && b.o2 > 0 && !state.lowO2Warned.has(b.id)) {
+      state.lowO2Warned.add(b.id);
+      addLog(`${b.name} O2 under a minute — hurry.`, 'bad');
+      sfx.alarm();
+    }
+    if (b.o2 <= 0) {
+      b.o2 = 0;
+      b.lost = true;
+      economy.lost += 1;
+      addLog(`${b.name} went dark. Crew lost.`, 'bad');
+      sfx.lost();
+    }
+  }
+}
+
+function stepHazards(dt) {
+  // Sun heat: inside 420 of Ember, hull cooks and fuel boils off.
+  const dSun = Math.hypot(tug.x - system.sun.x, tug.y - system.sun.y);
+  if (dSun < system.sun.r + 190) {
+    tug.hull -= 6 * dt;
+    tug.fuel = Math.max(0, tug.fuel - 2 * dt);
+  }
+  // Debris: a bump dents the hull and kills speed.
+  for (const a of system.asteroids) {
+    const d = Math.hypot(tug.x - a.x, tug.y - a.y);
+    if (d < a.r + 14) {
+      const nx = (tug.x - a.x) / (d || 1);
+      const ny = (tug.y - a.y) / (d || 1);
+      tug.x = a.x + nx * (a.r + 15);
+      tug.y = a.y + ny * (a.r + 15);
+      tug.vx = nx * 60;
+      tug.vy = ny * 60;
+      tug.hull -= 8;
+      addLog('Debris strike — hull -8.', 'bad');
+      sfx.alarm();
+      break;
+    }
+  }
+  // Solar flares: warning, then a wave that shoves the tug and drains fuel.
+  state.flareTimer -= dt;
+  if (state.flareTimer <= 5 && state.flareTimer > 0) state.flareWarn = state.flareTimer;
+  else state.flareWarn = 0;
+  if (state.flareTimer <= 0) {
+    state.flareTimer = 42;
+    state.flareActive = 2.5;
+    sfx.flare();
+    addLog('Solar flare! Riding it out — hold on.', 'bad');
+  }
+  if (state.flareActive > 0) {
+    state.flareActive -= dt;
+    const d = Math.hypot(tug.x - system.sun.x, tug.y - system.sun.y);
+    if (d > system.sun.r + 300) {
+      tug.vx += ((tug.x - system.sun.x) / d) * 60 * dt;
+      tug.vy += ((tug.y - system.sun.y) / d) * 60 * dt;
+      tug.fuel = Math.max(0, tug.fuel - 1.5 * dt);
+    }
+  }
+  if (tug.hull <= 0) {
+    tug.hull = 0;
+    economy.over = true;
+    economy.triumph = false;
+    state.phase = 'over';
+    addLog('Lantern broke apart. Shift lost.', 'bad');
+  }
+}
+
+function stepPickups() {
+  for (const c of system.caches) {
+    if (c.taken) continue;
+    if (Math.hypot(tug.x - c.x, tug.y - c.y) < 34) {
+      c.taken = true;
+      economy.found += 1;
+      if (c.kind === 'fuel') {
+        tug.fuel = Math.min(100, tug.fuel + 15);
+        addLog(`Found ${c.name} (+15 fuel).`, 'good');
+      } else if (c.kind === 'credits') {
+        economy.credits += 40;
+        addLog(`Found ${c.name} (+40cr).`, 'good');
+      } else {
+        tug.hull = Math.min(100, tug.hull + 12);
+        addLog(`Found ${c.name} (+12 hull).`, 'good');
+      }
+      sfx.pickup();
+    }
+  }
+  for (const a of system.anomalies) {
+    if (a.found) continue;
+    if (Math.hypot(tug.x - a.x, tug.y - a.y) < 60) {
+      a.found = true;
+      economy.found += 1;
+      economy.credits += a.payout;
+      addLog(`Anomaly: ${a.name} +${a.payout}cr.`, 'good');
+      sfx.rescue();
+    }
+  }
+}
+
+// --- loop ----------------------------------------------------------------------
+
+let last = performance.now();
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  state.time += dt;
+
+  if (state.phase === 'title') {
+    if (wasPressed(input, 'Enter') || input.mouse.clicked) {
+      state.phase = 'play';
+      unlockAudio();
+      sfx.click();
+      addLog('Lantern away. Good hunting.', 'info');
+    }
+    // Idle drift behind the title screen.
+    cam.x = WORLD.w / 2 + Math.sin(state.time * 0.05) * 300;
+    cam.y = WORLD.h / 2 + Math.cos(state.time * 0.04) * 200;
+  } else if (state.phase === 'play' && !state.paused) {
+    stepTug(tug, input.keys, dt);
+    if (tug.towing) {
+      // The towed ship trails behind the tug.
+      tug.towing.x = tug.x - Math.cos(tug.angle) * 44;
+      tug.towing.y = tug.y - Math.sin(tug.angle) * 44;
+    }
+    state.scanCooldown = Math.max(0, state.scanCooldown - dt);
+    if (wasPressed(input, 'KeyS')) doScan(tug.x, tug.y, SCAN_RADIUS);
+    if (wasPressed(input, 'KeyE')) { tryDock(); tryDeliver(); }
+    if (input.mouse.clicked) {
+      const wx = cam.x + (input.mouse.cx - 640) / cam.zoom;
+      const wy = cam.y + (input.mouse.cy - 400) / cam.zoom;
+      state.nav = { x: wx, y: wy };
+      doScan(wx, wy, 520);
+    }
+    tryRefuelRepair();
+    stepBeacons(dt);
+    stepHazards(dt);
+    stepPickups();
+    for (const p of state.pulses.list) {
+      const found = stepPulse(p, system.beacons, dt);
+      for (const b of found) addLog(`Scan: ${b.name} ${Math.round(Math.hypot(b.x - tug.x, b.y - tug.y))}u, O2 ${Math.floor(b.o2 / 60)}:${String(Math.floor(b.o2 % 60)).padStart(2, '0')}.`, 'info');
+    }
+    state.pulses.list = state.pulses.list.filter((p) => p.alive);
+    if (stepClock(economy, dt)) {
+      state.phase = 'over';
+      addLog(`Shift over: ${economy.rescued} rescued, ${finalScore(economy)} pts.`, economy.triumph ? 'good' : 'info');
+    }
+    // Out of fuel: drift only, and the shift still ticks.
+    if (tug.fuel <= 0 && !state.fuelWarned) {
+      state.fuelWarned = true;
+      addLog('Fuel empty — drifting. Find a station.', 'bad');
+      sfx.alarm();
+    }
+    if (tug.fuel > 5) state.fuelWarned = false;
+    followCamera(cam, tug.x, tug.y, dt);
+    if (wasPressed(input, 'KeyM')) toggleMute();
+  } else if (state.phase === 'over') {
+    if (wasPressed(input, 'KeyR')) window.location.reload();
+  }
+
+  // Keep the nearest beacon's distance handy for the HUD hint.
+  const near = nearestBeacon(500);
+  state.nearest = near;
+  render(ctx, state, state.time);
+  endFrame(input);
   requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
 
-// A small, clearly-named handle for playtesting and screenshots: the shot
-// driver calls the same actions a pilot's clicks call, then reads the state.
-window.EMBER_ATLAS = {
-  state,
-  actions: {
-    select(id) {
-      const sys = systemById(state.galaxy, id);
-      if (!sys) return false;
-      state.selectedId = id;
-      state.routeCost = jumpCost(state.ship, sys);
-      if (state.phase === 'start') state.phase = 'play';
-      return true;
-    },
-    jump: () => actions.jump(),
-    scan: () => actions.scan(),
-    survey: () => actions.survey(),
-    refuel: () => actions.refuel(),
-    repair: () => actions.repair(),
-    scoop: () => actions.scoop(),
-    claim: () => actions.claim(),
-    rescue: () => actions.rescue(),
-  },
-};
+requestAnimationFrame(frame);
