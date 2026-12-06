@@ -1,88 +1,49 @@
-// input.js — one job: turn mouse clicks and key presses into game actions.
-// Hit-testing reuses the button rects render.js records each frame, and the
-// system positions the galaxy defines.
-import { jumpCost } from './galaxy.js';
-
-export function attachInput(canvas, state, actions) {
-  canvas.addEventListener('click', (ev) => {
-    const rect = canvas.getBoundingClientRect();
-    const x = (ev.clientX - rect.left) * (canvas.width / rect.width);
-    const y = (ev.clientY - rect.top) * (canvas.height / rect.height);
-    handleClick(state, actions, x, y);
-  });
-  window.addEventListener('keydown', (ev) => {
-    if (ev.repeat) return;
-    handleKey(state, actions, ev.key.toLowerCase());
-  });
+// input.js — keyboard and mouse, nothing else.
+// One job: remember what the player is holding and where they clicked.
+export function createInput() {
+  return {
+    keys: new Set(),
+    pressed: new Set(), // keys pressed since last frame (edge-triggered)
+    mouse: { x: 0, y: 0, clicked: false, cx: 0, cy: 0 },
+  };
 }
 
-export function handleClick(state, actions, x, y) {
-  // buttons first (they sit on top of the map)
-  for (const b of state.ui.buttons) {
-    if (b.enabled && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
-      doAction(state, actions, b.id);
-      return;
+export function attachInput(input, canvas) {
+  window.addEventListener('keydown', (e) => {
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+      e.preventDefault();
     }
-  }
-  // then systems on the map
-  let best = null;
-  let bestD = 22;
-  for (const sys of state.galaxy.systems) {
-    const d = Math.hypot(sys.x - x, sys.y - y);
-    if (d < bestD) { best = sys; bestD = d; }
-  }
-  if (best) {
-    state.selectedId = best.id;
-    state.routeCost = jumpCost(state.ship, best);
-    actions.blip();
-    if (state.phase === 'start') state.phase = 'play';
-  }
+    if (!e.repeat) input.pressed.add(e.code);
+    input.keys.add(e.code);
+  });
+  window.addEventListener('keyup', (e) => {
+    input.keys.delete(e.code);
+  });
+  canvas.addEventListener('mousemove', (e) => {
+    const r = canvas.getBoundingClientRect();
+    input.mouse.x = e.clientX - r.left;
+    input.mouse.y = e.clientY - r.top;
+  });
+  canvas.addEventListener('click', (e) => {
+    const r = canvas.getBoundingClientRect();
+    input.mouse.cx = e.clientX - r.left;
+    input.mouse.cy = e.clientY - r.top;
+    input.mouse.clicked = true;
+  });
+  window.addEventListener('blur', () => input.keys.clear());
 }
 
-export function handleKey(state, actions, key) {
-  if (state.phase === 'won' || state.phase === 'lost') {
-    if (key === 'r') actions.restart();
-    return;
+// Was this key pressed since the last frame? Consumes the press.
+export function wasPressed(input, code) {
+  if (input.pressed.has(code)) {
+    input.pressed.delete(code);
+    return true;
   }
-  if (key === 'h') {
-    state.phase = state.phase === 'help' ? 'play' : 'help';
-    return;
-  }
-  if (key === 'm') { actions.toggleMute(); return; }
-  if (state.phase === 'start') {
-    if (key === 'enter' || key === ' ') state.phase = 'play';
-    return;
-  }
-  if (state.phase === 'help') return;
-  if (key === 'j') return doAction(state, actions, 'jump');
-  if (key === 's') return doAction(state, actions, 'scan');
-  if (key === 'v') return doAction(state, actions, 'survey');
-  if (key === 'r') return doAction(state, actions, 'refuel');
-  if (key === 'p') return doAction(state, actions, 'repair');
-  if (key === 'g') return doAction(state, actions, 'scoop');
-  if (key === 'c') return doAction(state, actions, 'claim');
-  if (key === 'x') return doAction(state, actions, 'rescue');
-  if (key === 'arrowright' || key === 'arrowdown' || key === 'arrowleft' || key === 'arrowup') {
-    cycleSelection(state, key);
-  }
+  return false;
 }
 
-function cycleSelection(state, key) {
-  const systems = state.galaxy.systems;
-  const cur = systems.findIndex((s) => s.id === state.selectedId);
-  const next = (cur + (key === 'arrowright' || key === 'arrowdown' ? 1 : -1) + systems.length) % systems.length;
-  state.selectedId = systems[next].id;
-  state.routeCost = jumpCost(state.ship, systems[next]);
-}
-
-function doAction(state, actions, id) {
-  if (state.ship.flight) return; // busy flying
-  if (id === 'jump') actions.jump();
-  if (id === 'scan') actions.scan();
-  if (id === 'survey') actions.survey();
-  if (id === 'refuel') actions.refuel();
-  if (id === 'repair') actions.repair();
-  if (id === 'scoop') actions.scoop();
-  if (id === 'claim') actions.claim();
-  if (id === 'rescue') actions.rescue();
+// Clear the edge-triggered presses at the end of a frame.
+export function endFrame(input) {
+  input.pressed.clear();
+  input.mouse.clicked = false;
 }
