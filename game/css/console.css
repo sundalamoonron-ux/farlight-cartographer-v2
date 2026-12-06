@@ -1,19 +1,31 @@
-/* The Ember Atlas — survey-console shell. The game itself is drawn on canvas;
-   this sheet only frames the page so the canvas fills a desktop viewport. */
+/* console.css — the page chrome around the EMBERLINE canvas. */
+* { box-sizing: border-box; }
+
 html, body {
   margin: 0;
   padding: 0;
-  background: #04060f;
-  height: 100%;
-  overflow: hidden;
+  background: #02040a;
+  color: #c8d8e8;
+  font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
 }
 
-canvas#game {
+#stage {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  padding: 0;
+}
+
+#game {
   display: block;
-  width: 1280px;
-  height: 720px;
-  margin: 0 auto;
-  background: #070b1a;
-  image-rendering: auto;
+  width: min(1280px, 100vw);
+  height: auto;
+  background: #04070d;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
   cursor: crosshair;
 }
