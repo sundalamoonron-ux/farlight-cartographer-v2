@@ -1,45 +1,55 @@
-// economy.js — one job: money, fuel and repairs. Stations sell fuel and fix
-// hulls; gas giants let a brave pilot scoop free fuel at a cost in hull.
-export const FUEL_PRICE = 2; // credits per unit of fuel
-export const REPAIR_PRICE = 1; // credits per point of hull
-export const RESCUE_COST = 30; // credits to call a rescue tug
-export const RESCUE_FUEL = 40;
-export const RESCUE_HOURS = 12;
+// economy.js — credits, the shift clock, and what a rescue is worth.
+// One job: keep the run's numbers honest. No drawing, no physics.
+export const SHIFT_SECONDS = 360; // one six-minute shift
+export const RESCUE_TARGET = 8;   // rescues that call the shift a triumph
 
-// Fill the tank as far as credits allow. Returns units bought.
-export function refuel(ship) {
-  const need = ship.fuelMax - ship.fuel;
-  if (need <= 0) return 0;
-  const afford = Math.floor(ship.credits / FUEL_PRICE);
-  const bought = Math.min(need, afford);
-  ship.fuel += bought;
-  ship.credits -= bought * FUEL_PRICE;
-  return bought;
+export function createEconomy() {
+  return {
+    credits: 60,
+    rescued: 0,
+    lost: 0,
+    found: 0,          // caches + anomalies found
+    shiftLeft: SHIFT_SECONDS,
+    over: false,
+    triumph: false,
+  };
 }
 
-// Repair hull as far as credits allow. Returns points repaired.
-export function repair(ship) {
-  const need = ship.hullMax - ship.hull;
-  if (need <= 0) return 0;
-  const afford = Math.floor(ship.credits / REPAIR_PRICE);
-  const fixed = Math.min(need, afford);
-  ship.hull += fixed;
-  ship.credits -= fixed * REPAIR_PRICE;
-  return fixed;
+// What a delivered rescue pays: base payout plus a crew bonus.
+export function rescuePayout(beacon) {
+  return beacon.payout + beacon.crew * 25;
 }
 
-// Scoop fuel from a gas giant: free, but the storm costs hull and time.
-export function scoop(ship) {
-  const gained = Math.min(30, ship.fuelMax - ship.fuel);
-  ship.fuel += gained;
-  ship.hull = Math.max(1, ship.hull - 8);
-  return gained;
+// Refuel price at a station: credits per 10 fuel.
+export function fuelPrice(station) {
+  return station.fuelPrice * 10;
 }
 
-// Call a rescue tug when stranded with no fuel. Returns false if unaffordable.
-export function rescue(ship) {
-  if (ship.credits < RESCUE_COST) return false;
-  ship.credits -= RESCUE_COST;
-  ship.fuel = RESCUE_FUEL;
-  return true;
+// Repair price at a station: credits per 10 hull.
+export function repairPrice(station) {
+  return station.repairPrice * 10;
+}
+
+// Tick the shift clock. Returns true the moment the shift ends.
+export function stepClock(economy, dt) {
+  if (economy.over) return false;
+  economy.shiftLeft -= dt;
+  if (economy.shiftLeft <= 0) {
+    economy.shiftLeft = 0;
+    economy.over = true;
+    economy.triumph = economy.rescued >= RESCUE_TARGET;
+    return true;
+  }
+  return false;
+}
+
+// Final score: rescues matter most, credits second.
+export function finalScore(economy) {
+  return economy.rescued * 150 + economy.credits + economy.found * 40;
+}
+
+// Format seconds as M:SS for the HUD clock.
+export function clockText(seconds) {
+  const s = Math.max(0, Math.ceil(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
